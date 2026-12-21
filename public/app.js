@@ -27,6 +27,14 @@ function setStatus(text, kind = 'info') {
   els.statusBanner.className = `status-banner ${kind}`;
 }
 function hideStatus() { els.statusBanner.className = 'status-banner hidden'; }
+// Never show raw JS/network errors to the user — Hebrew messages only.
+function friendlyError(err, fallback = 'משהו השתבש. נסו שוב בעוד רגע.') {
+  const msg = err && err.message ? String(err.message) : '';
+  return /[\u0590-\u05FF]/.test(msg) ? msg : fallback;
+}
+function escapeHtml(t) {
+  return String(t ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
 function validHex(c, fallback) {
   return typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c.trim()) ? c.trim() : fallback;
@@ -141,11 +149,12 @@ function loadImageFromDataUrl(dataUrl, name, mimeType) {
     oc.width = img.naturalWidth; oc.height = img.naturalHeight;
     oc.getContext('2d').drawImage(img, 0, 0);
     state.originalCanvas = oc;
-    els.resultCard.classList.add('hidden');
-    els.fileMeta.textContent = `${name || 'תמונה'} · ${img.naturalWidth}×${img.naturalHeight}`;
+    els.resultCard.classList.remove('hidden'); // preview visible immediately, before scanning
+    els.fileMeta.textContent = `${name || 'תמונה'} · ${Math.round(img.naturalWidth)}×${Math.round(img.naturalHeight)}`;
     els.fileMeta.classList.remove('hidden');
     els.analyzeBtn.disabled = false;
     setStatus('התמונה נטענה. לחצו על "סריקת שגיאות עברית".', 'ok');
+    renderFixesList();
     drawPreview();
   };
   img.onerror = () => setStatus('לא הצלחנו לקרוא את התמונה הזו. נסו קובץ אחר.', 'error');
@@ -263,7 +272,7 @@ els.analyzeBtn.addEventListener('click', async () => {
       setStatus(`נמצאו ${state.fixes.length} תיקונים. בדקו אותם למטה והורידו את התמונה המתוקנת.`, 'ok');
     }
   } catch (err) {
-    setStatus(err.message || 'משהו השתבש בסריקה. נסו שוב.', 'error');
+    setStatus(friendlyError(err, 'משהו השתבש בסריקה. נסו שוב.'), 'error');
   } finally {
     els.analyzeBtn.disabled = false;
     els.analyzeBtn.textContent = '🔍 סריקת שגיאות עברית';
@@ -274,9 +283,77 @@ els.analyzeBtn.addEventListener('click', async () => {
 function renderFixesList() {
   els.fixesList.innerHTML = '';
   if (state.fixes.length === 0) {
-    els.fixesList.innerHTML = '<div class="no-fixes">אין תיקונים. אפשר להוסיף תיקון ידני למטה.</div>';
+    els.fixesList.innerHTML = '<div class="no-fixes">אין תיקונים עדיין. סרקו את התמונה או הוסיפו תיקון ידני למטה.</div>';
     return;
   }
+  state.fixes.forEach((fix, i) => {
+    const item = document.createElement('div');
+    item.className = 'fix-item' + (fix.enabled ? '' : ' off');
+    item.innerHTML = `
+      <div class="fix-head">
+        <span class="fix-num">${i + 1}</span>
+        <span class="fix-orig">${escapeHtml(fix.original) || '—'}</span>
+        <span class="fix-arrow">←</span>
+        <input class="fix-corrected" type="text" value="${escapeHtml(fix.corrected)}" aria-label="טקסט מתוקן" />
+      </div>
+      ${fix.reason ? `<p class="fix-reason">${escapeHtml(fix.reason)}</p>` : ''}
+      <div class="fix-controls">
+        <label class="switch"><input type="checkbox" class="fix-enabled" ${fix.enabled ? 'checked' : ''} /> פעיל</label>
+        <label>גודל גופן <input type="range" class="fix-font" min="50" max="200" value="${Math.round(fix.fontScale * 100)}" /></label>
+        <label>צבע טקסט <input type="color" class="fix-text-color" value="${validHex(fix.textColor, '#1a1a1a')}" /></label>
+        <label>צבע רקע <input type="color" class="fix-bg-color" value="${validHex(fix.bgColor, '#ffffff')}" /></label>
+      </div>`;
+    item.querySelector('.fix-enabled').addEventListener('change', (e) => {
+      fix.enabled = e.target.checked;
+      item.classList.toggle('off', !fix.enabled);
+      drawPreview();
+    });
+    item.querySelector('.fix-corrected').addEventListener('input', (e) => {
+      fix.corrected = e.target.value;
+      if (fix.correctedLine && fix.lineText && fix.original && fix.lineText.includes(fix.original)) {
+        fix.correctedLine = fix.lineText.replace(fix.original, fix.corrected);
+      }
+      drawPreview();
+    });
+    item.querySelector('.fix-font').addEventListener('input', (e) => {
+      fix.fontScale = Number(e.target.value) / 100;
+      drawPreview();
+    });
+    item.querySelector('.fix-text-color').addEventListener('input', (e) => {
+      fix.textColor = e.target.value; fix.textAuto = false; drawPreview();
+    });
+    item.querySelector('.fix-bg-color').addEventListener('input', (e) => {
+      fix.bgColor = e.target.value; fix.bgAuto = false; drawPreview();
+    });
+    els.fixesList.appendChild(item);
+  });
+}
+
+els.addFixBtn.addEventListener('click', () => {
+  if (!state.image) return;
+  const fix = applySampledColors({
+    original: '', corrected: 'טקסט מתוקן', reason: 'תיקון ידני',
+    lineText: '', correctedLine: '',
+    box: { x: 35, y: 45, width: 30, height: 7 }, lineBox: null,
+    textColor: '#1a1a1a', bgColor: '#ffffff',
+    fontSizePercent: 4, bold: true, enabled: true, fontScale: 1,
+    bgAuto: true, textAuto: true,
+  });
+  state.fixes.push(fix);
+  renderFixesList();
+  drawPreview();
+});
+
+// ---------- canvas drawing ----------
+function renderToCanvas(canvas, { guides = false } = {}) {
+  if (!state.image) return;
+  const W = state.image.naturalWidth;
+  const H = state.image.naturalHeight;
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(state.image, 0, 0, W, H);
+
   state.fixes.forEach((fix, i) => {
     if (!fix.enabled) return;
     const draw = effectiveDraw(fix);
@@ -345,7 +422,12 @@ function renderFixesList() {
 
 function drawPreview() {
   if (!state.image) return;
-  renderToCanvas(els.previewCanvas, { guides: els.showGuides.checked });
+  try {
+    renderToCanvas(els.previewCanvas, { guides: els.showGuides.checked });
+  } catch (err) {
+    console.error(err);
+    setStatus('לא הצלחנו להציג את התמונה. נסו להעלות אותה שוב.', 'error');
+  }
 }
 els.showGuides.addEventListener('change', drawPreview);
 
@@ -397,7 +479,10 @@ function exportBlob(type, quality) {
 }
 async function download(type, ext, quality) {
   if (!state.image) return;
-  const blob = await exportBlob(type, quality);
+  let blob;
+  try { blob = await exportBlob(type, quality); }
+  catch (err) { console.error(err); setStatus('ההורדה נכשלה. נסו שוב.', 'error'); return; }
+  if (!blob) { setStatus('ההורדה נכשלה. נסו שוב.', 'error'); return; }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `${state.fileName}-מתוקן.${ext}`;
