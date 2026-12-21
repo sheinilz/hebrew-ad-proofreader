@@ -3,6 +3,44 @@ import { guard } from './_guard.js';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
+// Gemini grounding often uses a 0-1000 scale even when asked for percents.
+// Normalize defensively so a box never gets clamped into a corner.
+function pct(value, fallback) {
+  let v = Number(value);
+  if (!Number.isFinite(v)) return fallback;
+  while (v > 100) v /= 10;
+  return Math.min(100, Math.max(0, v));
+}
+function normalizeBox(box, fallback = { x: 10, y: 10, width: 30, height: 6 }) {
+  if (!box || typeof box !== 'object') return { ...fallback };
+  // If ANY coordinate exceeds 100 the whole box is on a 0-1000 scale:
+  // divide every value, including small ones like height=60 (-> 6%).
+  const raw = [box.x, box.y, box.width, box.height].map(Number);
+  if (raw.some((v) => Number.isFinite(v) && v > 100)) {
+    box = { x: raw[0] / 10, y: raw[1] / 10, width: raw[2] / 10, height: raw[3] / 10 };
+  }
+  const x = Math.min(98, pct(box.x, fallback.x));
+  const y = Math.min(98, pct(box.y, fallback.y));
+  const width = Math.min(100 - x, Math.max(2, pct(box.width, fallback.width)));
+  const height = Math.min(100 - y, Math.max(1, pct(box.height, fallback.height)));
+  return { x, y, width, height };
+}
+function normalizeAudit(audit) {
+  if (!audit || !Array.isArray(audit.fixes)) return audit;
+  audit.fixes = audit.fixes.map((fix) => {
+    let fontSizePercent = Number(fix.fontSizePercent);
+    if (!Number.isFinite(fontSizePercent) || fontSizePercent <= 0) fontSizePercent = 4;
+    while (fontSizePercent > 25) fontSizePercent /= 10;
+    return {
+      ...fix,
+      box: normalizeBox(fix.box),
+      lineBox: fix.lineBox ? normalizeBox(fix.lineBox) : null,
+      fontSizePercent: Math.min(25, Math.max(1, fontSizePercent)),
+    };
+  });
+  return audit;
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -29,15 +67,21 @@ Identify:
 3. Non-standard Hebrew phrasing, missing/wrong gender agreement, or broken punctuation.
 ${ignoredTerms}
 
-For every fix, also report WHERE the erroneous word or short phrase is in the image, as precisely as you can:
-- box: {x, y, width, height} in PERCENT of the image dimensions (0-100).
-  x,y = top-left corner of the erroneous text; width/height = its size.
-  The box must tightly surround ONLY the erroneous word/phrase (not the whole line unless the whole line is wrong).
-  Look carefully at the image layout before answering; accurate coordinates matter more than anything else.
+For every fix, also report WHERE the erroneous text is in the image, as precisely as you can.
+CRITICAL coordinate rules:
+- All coordinates are PERCENT of the image size, from 0 to 100. NEVER use a 0-1000 scale.
+  Example: text starting one quarter from the left and halfway down has x=25, y=50 (not 250, 500).
+- box: {x, y, width, height}. x,y is the TOP-LEFT corner; width/height are the box size, all in percent.
+- box must enclose the ENTIRE erroneous word or phrase, including every letter, with a small margin.
+  Do not return a tiny box around one letter, and do not return only a point.
+- lineText: the complete visible line of text containing the error, exactly as written.
+- correctedLine: that same complete line after correction, with all other words unchanged.
+- lineBox: {x, y, width, height} in percent (0-100), tightly enclosing that complete line.
 - textColor: estimated hex color of the letters, e.g. "#1a1a1a".
 - bgColor: estimated hex color of the background directly behind the letters, e.g. "#ffffff".
-- fontSizePercent: estimated font size as percent of the image HEIGHT (e.g. a headline might be 6, small print 2).
+- fontSizePercent: estimated font size as percent of the image HEIGHT (e.g. a headline might be 6, small print 2). Never above 25.
 - bold: true if the text looks bold/heavy.
+Look carefully at the image layout before answering; accurate coordinates matter more than anything else.
 
 Return a structured JSON audit. If no errors exist, return an empty fixes array.
     `.trim();
@@ -69,6 +113,18 @@ Return a structured JSON audit. If no errors exist, return an empty fixes array.
                   corrected: { type: Type.STRING },
                   reason: { type: Type.STRING },
                   locationHint: { type: Type.STRING },
+                  lineText: { type: Type.STRING },
+                  correctedLine: { type: Type.STRING },
+                  lineBox: {
+                    type: Type.OBJECT,
+                    properties: {
+                      x: { type: Type.NUMBER },
+                      y: { type: Type.NUMBER },
+                      width: { type: Type.NUMBER },
+                      height: { type: Type.NUMBER },
+                    },
+                    required: ['x', 'y', 'width', 'height'],
+                  },
                   box: {
                     type: Type.OBJECT,
                     properties: {
@@ -84,7 +140,7 @@ Return a structured JSON audit. If no errors exist, return an empty fixes array.
                   fontSizePercent: { type: Type.NUMBER },
                   bold: { type: Type.BOOLEAN },
                 },
-                required: ['original', 'corrected', 'reason', 'locationHint', 'box', 'textColor', 'bgColor', 'fontSizePercent', 'bold'],
+                required: ['original', 'corrected', 'reason', 'locationHint', 'lineText', 'correctedLine', 'box', 'lineBox', 'textColor', 'bgColor', 'fontSizePercent', 'bold'],
               },
             },
           },
@@ -93,7 +149,7 @@ Return a structured JSON audit. If no errors exist, return an empty fixes array.
       },
     });
 
-    const audit = JSON.parse(response.text);
+    const audit = normalizeAudit(JSON.parse(response.text));
     return res.status(200).json(audit);
   } catch (error) {
     console.error('Analyze API error:', error);
