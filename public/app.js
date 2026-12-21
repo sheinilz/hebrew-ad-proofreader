@@ -19,7 +19,21 @@ const state = {
   originalCanvas: null, // offscreen copy of the original, for background sampling
 };
 
-const FONT_STACK = '"Segoe UI", system-ui, Arial, sans-serif';
+const FONT_STACK = 'Heebo, Assistant, Rubik, "Segoe UI", Arial, sans-serif';
+// Load quality Hebrew fonts (several weights) and redraw once ready, so the
+// corrected text looks like designed ad typography, not a system fallback.
+(function loadHebrewFonts() {
+  try {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = 'https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;700;800;900&family=Assistant:wght@400;600;800&family=Rubik:wght@400;600;800&display=swap';
+    document.head.appendChild(link);
+    if (document.fonts?.load) {
+      Promise.all([400,500,700,800,900].map((w) => document.fonts.load(`${w} 40px Heebo`, 'אבג')))
+        .then(() => { if (state.image) drawPreview(); }).catch(() => {});
+    }
+  } catch { /* offline: fall back to system fonts */ }
+})();
 
 // ---------- helpers ----------
 function setStatus(text, kind = 'info') {
@@ -113,18 +127,140 @@ function sampleBackground(box) {
   const median = (arr) => arr.sort((a, b) => a - b)[Math.floor(arr.length / 2)];
   return rgbToHex(median(rs), median(gs), median(bs));
 }
-// Give a fix a sampled background and a text color that is actually visible on it.
+// Sample the ORIGINAL letter color from inside the box: pixels farthest
+// from the background color are the ink. Median of the strongest cluster.
+// Also estimate stroke weight from the ink coverage ratio.
+function sampleInk(box, bgHex) {
+  const src = state.originalCanvas;
+  if (!src) return null;
+  const W = src.width, H = src.height;
+  const bx = Math.max(0, Math.floor((box.x / 100) * W));
+  const by = Math.max(0, Math.floor((box.y / 100) * H));
+  const bw = Math.min(W - bx, Math.ceil((box.width / 100) * W));
+  const bh = Math.min(H - by, Math.ceil((box.height / 100) * H));
+  if (bw < 4 || bh < 4) return null;
+  let data;
+  try { data = src.getContext('2d').getImageData(bx, by, bw, bh).data; }
+  catch { return null; }
+  const bg = hexToRgb(bgHex);
+  const cands = [];
+  let inkCount = 0, total = 0;
+  const step = Math.max(1, Math.floor(Math.min(bw, bh) / 60));
+  for (let y = 0; y < bh; y += step) {
+    for (let x = 0; x < bw; x += step) {
+      const i = (y * bw + x) * 4;
+      if (data[i + 3] < 200) continue;
+      total++;
+      const dr = data[i] - bg.r, dg = data[i + 1] - bg.g, db = data[i + 2] - bg.b;
+      const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+      if (dist > 70) { inkCount++; cands.push({ r: data[i], g: data[i + 1], b: data[i + 2], dist }); }
+    }
+  }
+  if (cands.length < 6 || !total) return null;
+  cands.sort((a, b) => b.dist - a.dist);
+  const top = cands.slice(0, Math.max(6, Math.floor(cands.length * 0.35)));
+  const median = (k) => top.map((c) => c[k]).sort((a, b) => a - b)[Math.floor(top.length / 2)];
+  const inkRatio = inkCount / total;
+  // Heavier original strokes -> heavier font weight.
+  const weight = inkRatio > 0.34 ? 900 : inkRatio > 0.26 ? 800 : inkRatio > 0.18 ? 700 : inkRatio > 0.11 ? 500 : 400;
+  return { color: rgbToHex(median('r'), median('g'), median('b')), inkRatio, weight };
+}
+
+// Give a fix sampled background + sampled original ink color/weight.
 function applySampledColors(fix) {
-  const sampled = sampleBackground(fix.box);
+  const draw = effectiveDraw(fix);
+  const sampled = sampleBackground(draw.box);
   if (sampled && fix.bgAuto !== false) fix.bgColor = sampled;
+  const ink = sampleInk(draw.box, fix.bgColor);
+  if (ink) {
+    fix.fontWeight = ink.weight;
+    if (fix.textAuto !== false && contrastRatio(hexToRgb(ink.color), hexToRgb(fix.bgColor)) >= 2.2) {
+      fix.textColor = ink.color;
+    }
+  }
   if (fix.textAuto !== false) {
     const bg = hexToRgb(fix.bgColor);
-    if (contrastRatio(hexToRgb(fix.textColor), bg) < 3) {
+    if (contrastRatio(hexToRgb(fix.textColor), bg) < 2.6) {
       fix.textColor = contrastRatio({ r: 0, g: 0, b: 0 }, bg) >= contrastRatio({ r: 255, g: 255, b: 255 }, bg)
         ? '#111111' : '#ffffff';
     }
   }
   return fix;
+}
+
+// ---- Seamless cover patch ----
+// Instead of a flat rectangle (visible sticker), rebuild the covered area
+// by bilinear interpolation of the pixels just outside its four edges
+// (edge-stretch): gradients and photo backgrounds continue through the
+// patch. Alpha feathers to 0 across the padding zone, so there is no
+// hard rectangle edge; inside the text box alpha is 1 (original hidden).
+function drawCoverPatch(ctx, cover, boxPx, fix) {
+  const src = state.originalCanvas;
+  const cw = Math.max(1, Math.round(cover.w)), ch = Math.max(1, Math.round(cover.h));
+  const patch = document.createElement('canvas');
+  patch.width = cw; patch.height = ch;
+  const pctx = patch.getContext('2d');
+  const img = pctx.createImageData(cw, ch);
+  const out = img.data;
+
+  // Border samples from the original, 2px outside the cover.
+  let border = null;
+  if (src && fix.bgAuto !== false) {
+    const W = src.width, H = src.height;
+    const x0 = clamp(Math.round(cover.x) - 2, 0, W - 1);
+    const x1 = clamp(Math.round(cover.x + cover.w) + 1, 0, W - 1);
+    const y0 = clamp(Math.round(cover.y) - 2, 0, H - 1);
+    const y1 = clamp(Math.round(cover.y + cover.h) + 1, 0, H - 1);
+    try {
+      const sctx = src.getContext('2d');
+      border = {
+        left: sctx.getImageData(x0, clamp(Math.round(cover.y), 0, H - ch), 1, Math.min(ch, H)).data,
+        right: sctx.getImageData(x1, clamp(Math.round(cover.y), 0, H - ch), 1, Math.min(ch, H)).data,
+        top: sctx.getImageData(clamp(Math.round(cover.x), 0, W - cw), y0, Math.min(cw, W), 1).data,
+        bottom: sctx.getImageData(clamp(Math.round(cover.x), 0, W - cw), y1, Math.min(cw, W), 1).data,
+        lh: Math.min(ch, H), tw: Math.min(cw, W),
+      };
+    } catch { border = null; }
+  }
+  const solid = hexToRgb(fix.bgColor);
+  // Feather: full opacity inside boxPx (relative to cover), fading across pad.
+  const inX0 = boxPx.x - cover.x, inY0 = boxPx.y - cover.y;
+  const inX1 = inX0 + boxPx.w, inY1 = inY0 + boxPx.h;
+  const featherX = Math.max(2, inX0), featherY = Math.max(2, inY0);
+  const smooth = (t) => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+
+  for (let y = 0; y < ch; y++) {
+    const ty = ch > 1 ? y / (ch - 1) : 0;
+    for (let x = 0; x < cw; x++) {
+      const tx = cw > 1 ? x / (cw - 1) : 0;
+      let r, g, b;
+      if (border) {
+        const ly = Math.min(border.lh - 1, y) * 4;
+        const txp = Math.min(border.tw - 1, x) * 4;
+        // Horizontal interpolation left->right, vertical top->bottom, averaged.
+        const hr = border.left[ly] * (1 - tx) + border.right[ly] * tx;
+        const hg = border.left[ly + 1] * (1 - tx) + border.right[ly + 1] * tx;
+        const hb = border.left[ly + 2] * (1 - tx) + border.right[ly + 2] * tx;
+        const vr = border.top[txp] * (1 - ty) + border.bottom[txp] * ty;
+        const vg = border.top[txp + 1] * (1 - ty) + border.bottom[txp + 1] * ty;
+        const vb = border.top[txp + 2] * (1 - ty) + border.bottom[txp + 2] * ty;
+        r = (hr + vr) / 2; g = (hg + vg) / 2; b = (hb + vb) / 2;
+      } else { r = solid.r; g = solid.g; b = solid.b; }
+      // Tiny deterministic grain so flat areas don't look airbrushed.
+      const grain = ((x * 73856093) ^ (y * 19349663)) % 5 - 2;
+      const ax = x < inX0 ? smooth(1 - (inX0 - x) / featherX)
+        : x > inX1 ? smooth(1 - (x - inX1) / featherX) : 1;
+      const ay = y < inY0 ? smooth(1 - (inY0 - y) / featherY)
+        : y > inY1 ? smooth(1 - (y - inY1) / featherY) : 1;
+      const i = (y * cw + x) * 4;
+      out[i] = clamp(r + grain, 0, 255);
+      out[i + 1] = clamp(g + grain, 0, 255);
+      out[i + 2] = clamp(b + grain, 0, 255);
+      out[i + 3] = Math.round(255 * Math.min(ax, ay));
+    }
+  }
+  pctx.putImageData(img, 0, 0);
+  ctx.drawImage(patch, cover.x, cover.y);
 }
 // Decide what to draw: the whole corrected line when we have a reliable
 // line box much wider than the word box (more forgiving), else the word.
@@ -362,31 +498,29 @@ function renderToCanvas(canvas, { guides = false } = {}) {
     const by = (draw.box.y / 100) * H;
     const bw = (draw.box.width / 100) * W;
     const bh = (draw.box.height / 100) * H;
-    // Generous cover so the original word is fully hidden even if the
-    // model's box is a bit tight or slightly offset.
-    const padX = Math.max(bw * 0.15, W * 0.008, 6);
-    const padY = Math.max(bh * 0.35, H * 0.006, 4);
+    // Minimal cover: just enough pad to hide the original and to feather
+    // the patch edges into the surroundings (no visible sticker).
+    const padX = Math.max(bw * 0.07, W * 0.004, 4);
+    const padY = Math.max(bh * 0.22, H * 0.003, 3);
     const coverX = Math.max(0, bx - padX), coverY = Math.max(0, by - padY);
     const coverW = Math.min(W - coverX, bw + padX * 2);
     const coverH = Math.min(H - coverY, bh + padY * 2);
 
-    ctx.fillStyle = fix.bgColor;
-    ctx.fillRect(coverX, coverY, coverW, coverH);
+    drawCoverPatch(ctx,
+      { x: coverX, y: coverY, w: coverW, h: coverH },
+      { x: bx, y: by, w: bw, h: bh }, fix);
 
-    // Font: at least ~85% of the box height so it is clearly visible,
-    // grow to fill the box width, but never absurdly taller than the box.
-    let fontPx = Math.max((fix.fontSizePercent / 100) * H, bh * 0.85) * fix.fontScale;
-    fontPx = Math.max(fontPx, Math.min(H * 0.02, bh)); // sane minimum
-    const setFont = () => { ctx.font = `${fix.bold ? 'bold ' : ''}${fontPx}px ${FONT_STACK}`; };
+    // Font: height matched to the original letters (box height), weight
+    // matched to original stroke thickness. Shrink only if the corrected
+    // text is wider than the original; never inflate to fill the cover.
+    const weight = fix.fontWeight || (fix.bold ? 800 : 500);
+    let fontPx = Math.max((fix.fontSizePercent / 100) * H, bh * 0.92) * fix.fontScale;
+    fontPx = Math.min(fontPx, bh * 1.05 * fix.fontScale);
+    const setFont = () => { ctx.font = `${weight} ${fontPx}px ${FONT_STACK}`; };
     setFont();
+    const maxWidth = bw * 1.04;
     let textWidth = ctx.measureText(draw.text).width;
-    const maxWidth = coverW * 0.98;
-    if (textWidth > 0 && textWidth < maxWidth) {
-      fontPx = Math.min(fontPx * (maxWidth / textWidth), bh * 1.25 * fix.fontScale);
-      setFont();
-      textWidth = ctx.measureText(draw.text).width;
-    }
-    if (textWidth > maxWidth) {
+    if (textWidth > maxWidth && textWidth > 0) {
       fontPx *= maxWidth / textWidth;
       setFont();
     }
@@ -395,7 +529,7 @@ function renderToCanvas(canvas, { guides = false } = {}) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.direction = 'rtl';
-    ctx.fillText(draw.text, bx + bw / 2, by + bh / 2 + fontPx * 0.04);
+    ctx.fillText(draw.text, bx + bw / 2, by + bh / 2 + fontPx * 0.03);
 
     if (guides) {
       ctx.save();
