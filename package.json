@@ -7,6 +7,18 @@
     "dev": "vercel dev"
   },
   "dependencies": {
-    "@google/genai": "^0.1.2"
+    "@google/genai": "^3.12.0"
   }
 }
+
+
+
+
+
+
+
+
+
+
+
+
