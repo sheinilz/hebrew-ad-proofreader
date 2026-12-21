@@ -34,7 +34,7 @@ Return JSON indicating whether the rendering passed typographic verification.
   `.trim();
 
   const res = await ai.models.generateContent({
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.5-flash-lite',
     contents: [
       { inlineData: { data: imageBase64, mimeType: 'image/png' } },
       prompt,
@@ -78,7 +78,7 @@ export default async function handler(req, res) {
       const editPrompt = buildStrictRtlPrompt(fixes);
 
       const editResponse = await ai.models.generateContent({
-        model: 'gemini-2.5-flash-image',
+        model: 'gemini-nano-banana-2.1',
         contents: [
           { inlineData: { data: currentBase64, mimeType: currentMime } },
           editPrompt,
