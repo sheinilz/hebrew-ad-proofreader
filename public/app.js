@@ -1,389 +1,342 @@
+// Hebrew Ad Proofreader — client side.
+// Scanning uses /api/analyze (free-tier text model).
+// Fixing is done locally on a canvas: cover the erroneous text with the
+// background color and write the corrected text in its place.
+// No paid image model is involved.
+
+const els = {};
+['dropZone','fileInput','fileMeta','loadSampleBtn','brandDictInput','analyzeBtn',
+ 'statusBanner','resultCard','fixesList','addFixBtn','previewCanvas','showGuides',
+ 'downloadPngBtn','downloadJpgBtn','shareBtn']
+  .forEach((id) => { els[id] = document.getElementById(id); });
+
 const state = {
-  originalDataUrl: null,
-  fixedDataUrl: null,
+  image: null,        // HTMLImageElement (original)
+  fileName: 'מודעה',
+  dataUrl: null,      // original image as data URL (for analyze)
   mimeType: 'image/png',
-  fixes: [],
+  fixes: [],          // {original, corrected, reason, box{x,y,width,height %}, textColor, bgColor, fontSizePercent, bold, enabled, fontScale}
 };
 
-const els = {
-  dropZone: document.getElementById('dropZone'),
-  selectFileBtn: document.getElementById('selectFileBtn'),
-  fileInput: document.getElementById('fileInput'),
-  fileMeta: document.getElementById('fileMeta'),
-  brandDictInput: document.getElementById('brandDictInput'),
-  analyzeBtn: document.getElementById('analyzeBtn'),
-  auditSection: document.getElementById('auditSection'),
-  fixesList: document.getElementById('fixesList'),
-  addFixBtn: document.getElementById('addFixBtn'),
-  renderFixBtn: document.getElementById('renderFixBtn'),
-  loadSampleBtn: document.getElementById('loadSampleBtn'),
-  canvasEmptyState: document.getElementById('canvasEmptyState'),
-  previewWrapper: document.getElementById('previewWrapper'),
-  originalImage: document.getElementById('originalImage'),
-  fixedImage: document.getElementById('fixedImage'),
-  originalOverlay: document.getElementById('originalOverlay'),
-  compareSlider: document.getElementById('compareSlider'),
-  viewToggle: document.getElementById('viewToggle'),
-  statusBanner: document.getElementById('statusBanner'),
-  verificationLogs: document.getElementById('verificationLogs'),
-  exportActions: document.getElementById('exportActions'),
-  downloadBtn: document.getElementById('downloadBtn'),
-  copyBtn: document.getElementById('copyBtn'),
-  shareBtn: document.getElementById('shareBtn'),
-};
+const FONT_STACK = '"Segoe UI", system-ui, Arial, sans-serif';
 
-function setStatus(message, isError = false) {
-  els.statusBanner.textContent = message;
-  els.statusBanner.classList.remove('hidden', 'error');
-  if (isError) els.statusBanner.classList.add('error');
+// ---------- helpers ----------
+function setStatus(text, kind = 'info') {
+  els.statusBanner.textContent = text;
+  els.statusBanner.className = `status-banner ${kind}`;
+}
+function hideStatus() { els.statusBanner.className = 'status-banner hidden'; }
+function clamp(v, min, max) { return Math.min(max, Math.max(min, v)); }
+function validHex(c, fallback) {
+  return typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c.trim()) ? c.trim() : fallback;
 }
 
-function loadImageFile(file) {
-  if (!file || !file.type.startsWith('image/')) {
-    setStatus('נא לבחור קובץ תמונה תקין.', true);
+// ---------- image loading ----------
+function loadImageFromDataUrl(dataUrl, name, mimeType) {
+  const img = new Image();
+  img.onload = () => {
+    state.image = img;
+    state.dataUrl = dataUrl;
+    state.mimeType = mimeType || 'image/png';
+    state.fileName = (name || 'מודעה').replace(/\.[^.]+$/, '');
+    state.fixes = [];
+    els.resultCard.classList.add('hidden');
+    els.fileMeta.textContent = `${name || 'תמונה'} · ${img.naturalWidth}×${img.naturalHeight}`;
+    els.fileMeta.classList.remove('hidden');
+    els.analyzeBtn.disabled = false;
+    setStatus('התמונה נטענה. לחצו על "סריקת שגיאות עברית".', 'ok');
+    drawPreview();
+  };
+  img.onerror = () => setStatus('לא הצלחנו לקרוא את התמונה הזו. נסו קובץ אחר.', 'error');
+  img.src = dataUrl;
+}
+
+function handleFile(file) {
+  if (!file) return;
+  if (!file.type.startsWith('image/')) {
+    setStatus('זה לא קובץ תמונה. בחרו תמונה (PNG, JPG או WebP).', 'error');
     return;
   }
-
+  if (file.size > 8 * 1024 * 1024) {
+    setStatus('התמונה גדולה מדי (מעל 8MB). נסו תמונה קטנה יותר.', 'error');
+    return;
+  }
   const reader = new FileReader();
-  reader.onload = () => {
-    const img = new Image();
-    img.onload = () => {
-      state.originalDataUrl = reader.result;
-      state.fixedDataUrl = null;
-      state.mimeType = file.type || 'image/png';
-
-      els.fileMeta.textContent = `קובץ נטען: ${file.name} (${img.naturalWidth}×${img.naturalHeight}px)`;
-      els.fileMeta.classList.remove('hidden');
-
-      els.originalImage.src = state.originalDataUrl;
-      els.fixedImage.src = state.originalDataUrl;
-      els.originalOverlay.style.width = '0%';
-      els.compareSlider.classList.add('hidden');
-      els.viewToggle.classList.add('hidden');
-      els.exportActions.classList.add('hidden');
-      els.auditSection.classList.add('hidden');
-      els.verificationLogs.classList.add('hidden');
-
-      els.canvasEmptyState.classList.add('hidden');
-      els.previewWrapper.classList.remove('hidden');
-      els.analyzeBtn.disabled = false;
-      setStatus('התמונה מוכנה לסריקה לשונית.');
-    };
-    img.src = reader.result;
-  };
+  reader.onload = () => loadImageFromDataUrl(reader.result, file.name, file.type);
+  reader.onerror = () => setStatus('קריאת הקובץ נכשלה. נסו שוב.', 'error');
   reader.readAsDataURL(file);
 }
 
-function generateSampleAdDataUrl() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 900;
-  canvas.height = 900;
-  const ctx = canvas.getContext('2d');
+els.dropZone.addEventListener('click', () => els.fileInput.click());
+els.dropZone.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); els.fileInput.click(); }
+});
+els.fileInput.addEventListener('change', () => handleFile(els.fileInput.files[0]));
+['dragover', 'dragenter'].forEach((ev) => els.dropZone.addEventListener(ev, (e) => {
+  e.preventDefault(); els.dropZone.classList.add('dragging');
+}));
+['dragleave', 'drop'].forEach((ev) => els.dropZone.addEventListener(ev, (e) => {
+  e.preventDefault(); els.dropZone.classList.remove('dragging');
+}));
+els.dropZone.addEventListener('drop', (e) => handleFile(e.dataTransfer.files[0]));
+document.addEventListener('paste', (e) => {
+  const item = [...(e.clipboardData?.items || [])].find((i) => i.type.startsWith('image/'));
+  if (item) handleFile(item.getAsFile());
+});
 
-  const grad = ctx.createLinearGradient(0, 0, 900, 900);
-  grad.addColorStop(0, '#1e3a8a');
-  grad.addColorStop(1, '#3b82f6');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 900, 900);
+// Sample ad generated locally, with planted errors, so anyone can try instantly.
+els.loadSampleBtn.addEventListener('click', () => {
+  const c = document.createElement('canvas');
+  c.width = 1080; c.height = 1080;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, 0, 1080);
+  g.addColorStop(0, '#fff3e0'); g.addColorStop(1, '#ffe0b2');
+  x.fillStyle = g; x.fillRect(0, 0, 1080, 1080);
+  x.textAlign = 'center'; x.direction = 'rtl';
+  x.fillStyle = '#d9480f'; x.font = `bold 110px ${FONT_STACK}`;
+  x.fillText('מבצצעים חמים!', 540, 240);
+  x.fillStyle = '#2b2118'; x.font = `bold 64px ${FONT_STACK}`;
+  x.fillText('הנחהה של 50% על הכל', 540, 420);
+  x.font = `48px ${FONT_STACK}`;
+  x.fillText('משלוח חינם חינם עד הבית', 540, 560);
+  x.fillStyle = '#0b7285'; x.font = `bold 56px ${FONT_STACK}`;
+  x.fillText('מהרו להזמין עוד היום', 540, 760);
+  loadImageFromDataUrl(c.toDataURL('image/png'), 'מודעת-דוגמה.png', 'image/png');
+});
 
-  ctx.fillStyle = '#fbbf24';
-  ctx.beginPath();
-  ctx.roundRect(120, 140, 660, 620, 32);
-  ctx.fill();
-
-  ctx.fillStyle = '#0f172a';
-  ctx.textAlign = 'center';
-  ctx.direction = 'rtl';
-
-  ctx.font = 'bold 64px Arial';
-  ctx.fillText('מבצצעים מיוחדים לקיץ!', 450, 290);
-
-  ctx.font = 'bold 48px Arial';
-  ctx.fillText('50% הנחהה על כל הקולקצייה', 450, 410);
-
-  ctx.font = '38px Arial';
-  ctx.fillText('משלוח חינם חינם עד הבית', 450, 520);
-
-  ctx.fillStyle = '#1e3a8a';
-  ctx.beginPath();
-  ctx.roundRect(260, 600, 380, 90, 16);
-  ctx.fill();
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 38px Arial';
-  ctx.fillText('להזמנה לחצצו כאן', 450, 658);
-
-  return canvas.toDataURL('image/png');
-}
-
-function renderFixesList() {
-  els.fixesList.innerHTML = '';
-
-  if (state.fixes.length === 0) {
-    els.fixesList.innerHTML = '<p class="fix-reason">לא נמצאו שגיאות כתיב בתמונה.</p>';
-    return;
-  }
-
-  state.fixes.forEach((item, index) => {
-    const wrapper = document.createElement('div');
-    wrapper.className = 'fix-item';
-    wrapper.innerHTML = `
-      <div class="fix-row">
-        <input type="text" data-field="original" data-idx="${index}" value="${item.original}" placeholder="טקסט מקורי" />
-        <input type="text" data-field="corrected" data-idx="${index}" value="${item.corrected}" placeholder="טקסט מתוקן" />
-        <button type="button" class="remove-fix-btn" data-remove="${index}" title="הסר">×</button>
-      </div>
-      <div class="fix-reason">${item.reason} (${item.locationHint})</div>
-    `;
-    els.fixesList.appendChild(wrapper);
-  });
-}
-
-async function analyzeImage() {
-  if (!state.originalDataUrl) return;
-
+// ---------- analyze ----------
+els.analyzeBtn.addEventListener('click', async () => {
+  if (!state.image) return;
   els.analyzeBtn.disabled = true;
-  els.analyzeBtn.textContent = 'סורק טקסט בתמונה...';
-  setStatus('מנתח את הטקסט העברי במודעה...');
-
+  els.analyzeBtn.textContent = '⏳ סורקים את המודעה…';
+  setStatus('קוראים את הטקסט בתמונה ובודקים את העברית. זה לוקח כמה שניות.', 'info');
   try {
-    const brandDictionary = els.brandDictInput.value
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    const response = await fetch('/api/analyze', {
+    const brandDictionary = els.brandDictInput.value.split(',').map((s) => s.trim()).filter(Boolean);
+    const res = await fetch('/api/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        imageBase64: state.originalDataUrl,
-        mimeType: state.mimeType,
-        brandDictionary,
-      }),
+      body: JSON.stringify({ imageBase64: state.dataUrl, mimeType: state.mimeType, brandDictionary }),
     });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'הסריקה נכשלה. נסו שוב בעוד רגע.');
 
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'שגיאה בסריקה');
+    state.fixes = (data.fixes || []).map((f) => ({
+      original: f.original || '',
+      corrected: f.corrected || '',
+      reason: f.reason || '',
+      box: {
+        x: clamp(Number(f.box?.x) || 10, 0, 98),
+        y: clamp(Number(f.box?.y) || 10, 0, 98),
+        width: clamp(Number(f.box?.width) || 30, 2, 100),
+        height: clamp(Number(f.box?.height) || 6, 1, 100),
+      },
+      textColor: validHex(f.textColor, '#1a1a1a'),
+      bgColor: validHex(f.bgColor, '#ffffff'),
+      fontSizePercent: clamp(Number(f.fontSizePercent) || 4, 1, 25),
+      bold: Boolean(f.bold),
+      enabled: true,
+      fontScale: 1,
+    }));
 
-    state.fixes = data.fixes || [];
     renderFixesList();
-    els.auditSection.classList.remove('hidden');
-
-    if (state.fixes.length > 0) {
-      setStatus(`אותרו ${state.fixes.length} תיקונים מומלצים. ניתן לערוך אותם לפני ההפקה.`);
+    els.resultCard.classList.remove('hidden');
+    drawPreview();
+    els.resultCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (state.fixes.length === 0) {
+      setStatus('לא נמצאו שגיאות. העברית במודעה תקינה 🎉', 'ok');
     } else {
-      setStatus('העברית במודעה תקינה! לא נמצאו שגיאות.');
+      setStatus(`נמצאו ${state.fixes.length} תיקונים. בדקו אותם למטה והורידו את התמונה המתוקנת.`, 'ok');
     }
   } catch (err) {
-    setStatus(`שגיאה: ${err.message}`, true);
+    setStatus(err.message || 'משהו השתבש בסריקה. נסו שוב.', 'error');
   } finally {
     els.analyzeBtn.disabled = false;
-    els.analyzeBtn.textContent = 'סרוק שגיאות עברית';
+    els.analyzeBtn.textContent = '🔍 סריקת שגיאות עברית';
   }
-}
+});
 
-async function renderFixedImage() {
-  if (!state.originalDataUrl || state.fixes.length === 0) return;
-
-  els.renderFixBtn.disabled = true;
-  els.renderFixBtn.textContent = 'מתקן תמונה ומאמת RTL...';
-  setStatus('מבצע עריכה ממוקדת ואימות כיווניות אותיות...');
-
-  try {
-    const response = await fetch('/api/fix', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        imageBase64: state.originalDataUrl,
-        mimeType: state.mimeType,
-        fixes: state.fixes,
-      }),
+// ---------- fixes list ----------
+function renderFixesList() {
+  els.fixesList.innerHTML = '';
+  if (state.fixes.length === 0) {
+    els.fixesList.innerHTML = '<div class="no-fixes">אין תיקונים. אפשר להוסיף תיקון ידני למטה.</div>';
+    return;
+  }
+  state.fixes.forEach((fix, i) => {
+    const item = document.createElement('div');
+    item.className = 'fix-item' + (fix.enabled ? '' : ' off');
+    item.innerHTML = `
+      <div class="fix-head">
+        <span class="fix-num">${i + 1}</span>
+        <span class="fix-orig"></span>
+        <span class="fix-arrow">←</span>
+        <input class="fix-corrected" type="text" aria-label="טקסט מתוקן" />
+        <label class="switch"><input type="checkbox" class="fix-enabled" ${fix.enabled ? 'checked' : ''} /> פעיל</label>
+      </div>
+      <p class="fix-reason"></p>
+      <div class="fix-controls">
+        <label>גודל גופן <input type="range" class="fix-size" min="50" max="200" value="${Math.round(fix.fontScale * 100)}" /></label>
+        <label>צבע טקסט <input type="color" class="fix-text-color" value="${fix.textColor}" /></label>
+        <label>צבע רקע <input type="color" class="fix-bg-color" value="${fix.bgColor}" /></label>
+      </div>`;
+    item.querySelector('.fix-orig').textContent = fix.original || '(ידני)';
+    item.querySelector('.fix-reason').textContent = fix.reason || '';
+    const correctedInput = item.querySelector('.fix-corrected');
+    correctedInput.value = fix.corrected;
+    correctedInput.addEventListener('input', () => { fix.corrected = correctedInput.value; drawPreview(); });
+    item.querySelector('.fix-enabled').addEventListener('change', (e) => {
+      fix.enabled = e.target.checked;
+      item.classList.toggle('off', !fix.enabled);
+      drawPreview();
     });
-
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'שגיאה בהפקת התמונה');
-
-    state.fixedDataUrl = data.imageBase64;
-    els.fixedImage.src = state.fixedDataUrl;
-    els.originalOverlay.style.width = '50%';
-    els.compareSlider.value = 50;
-    els.compareSlider.classList.remove('hidden');
-    els.viewToggle.classList.remove('hidden');
-    els.exportActions.classList.remove('hidden');
-
-    syncCompareOverlayWidth();
-
-    if (Array.isArray(data.verificationLogs)) {
-      els.verificationLogs.innerHTML = data.verificationLogs
-        .map(
-          (log) =>
-            `<li>סבב ${log.attempt}: ${log.passed ? 'אימות RTL עבר בהצלחה' : 'זוהה חוסר דיוק, בוצע תיקון חוזר'} — ${log.note}</li>`
-        )
-        .join('');
-      els.verificationLogs.classList.remove('hidden');
-    }
-
-    setStatus('התמונה תוקנה בהצלחה ומוכנה להורדה.');
-  } catch (err) {
-    setStatus(`שגיאה: ${err.message}`, true);
-  } finally {
-    els.renderFixBtn.disabled = false;
-    els.renderFixBtn.textContent = 'הפק תמונה מתוקנת';
-  }
+    item.querySelector('.fix-size').addEventListener('input', (e) => {
+      fix.fontScale = Number(e.target.value) / 100; drawPreview();
+    });
+    item.querySelector('.fix-text-color').addEventListener('input', (e) => { fix.textColor = e.target.value; drawPreview(); });
+    item.querySelector('.fix-bg-color').addEventListener('input', (e) => { fix.bgColor = e.target.value; drawPreview(); });
+    els.fixesList.appendChild(item);
+  });
 }
-
-function syncCompareOverlayWidth() {
-  const containerWidth = els.fixedImage.clientWidth;
-  if (containerWidth > 0) {
-    els.originalImage.style.width = `${containerWidth}px`;
-  }
-}
-
-async function dataUrlToBlob(dataUrl) {
-  const res = await fetch(dataUrl);
-  return res.blob();
-}
-
-// Event Listeners
-els.selectFileBtn.addEventListener('click', (e) => {
-  e.stopPropagation();
-  els.fileInput.value = '';
-  els.fileInput.click();
-});
-
-els.dropZone.addEventListener('click', () => {
-  els.fileInput.value = '';
-  els.fileInput.click();
-});
-
-els.fileInput.addEventListener('change', (e) => {
-  const file = e.target.files?.[0];
-  if (file) loadImageFile(file);
-});
-
-els.dropZone.addEventListener('dragover', (e) => {
-  e.preventDefault();
-  els.dropZone.classList.add('dragover');
-});
-
-els.dropZone.addEventListener('dragleave', () => {
-  els.dropZone.classList.remove('dragover');
-});
-
-els.dropZone.addEventListener('drop', (e) => {
-  e.preventDefault();
-  els.dropZone.classList.remove('dragover');
-  const file = e.dataTransfer?.files?.[0];
-  if (file) loadImageFile(file);
-});
-
-window.addEventListener('paste', (e) => {
-  const item = Array.from(e.clipboardData?.items || []).find((i) =>
-    i.type.startsWith('image/')
-  );
-  if (item) {
-    const file = item.getAsFile();
-    if (file) loadImageFile(file);
-  }
-});
-
-els.loadSampleBtn.addEventListener('click', async () => {
-  const dataUrl = generateSampleAdDataUrl();
-  const blob = await dataUrlToBlob(dataUrl);
-  const sampleFile = new File([blob], 'sample-ai-ad.png', { type: 'image/png' });
-  loadImageFile(sampleFile);
-});
-
-els.fixesList.addEventListener('input', (e) => {
-  const idx = Number(e.target.dataset.idx);
-  const field = e.target.dataset.field;
-  if (!Number.isNaN(idx) && field && state.fixes[idx]) {
-    state.fixes[idx][field] = e.target.value;
-  }
-});
-
-els.fixesList.addEventListener('click', (e) => {
-  const removeIdx = e.target.dataset.remove;
-  if (removeIdx !== undefined) {
-    state.fixes.splice(Number(removeIdx), 1);
-    renderFixesList();
-  }
-});
 
 els.addFixBtn.addEventListener('click', () => {
   state.fixes.push({
-    original: '',
-    corrected: '',
-    reason: 'תיקון ידני',
-    locationHint: 'טקסט במודעה',
+    original: '', corrected: 'טקסט מתוקן', reason: 'תיקון ידני — גררו אותו למקום הנכון על התמונה.',
+    box: { x: 35, y: 45, width: 30, height: 7 },
+    textColor: '#1a1a1a', bgColor: '#ffffff', fontSizePercent: 4.5,
+    bold: true, enabled: true, fontScale: 1,
   });
   renderFixesList();
+  drawPreview();
 });
 
-els.analyzeBtn.addEventListener('click', analyzeImage);
-els.renderFixBtn.addEventListener('click', renderFixedImage);
+// ---------- canvas rendering ----------
+function renderToCanvas(canvas, { guides = false } = {}) {
+  const img = state.image;
+  if (!img) return;
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  const W = canvas.width, H = canvas.height;
 
-els.compareSlider.addEventListener('input', (e) => {
-  els.originalOverlay.style.width = `${e.target.value}%`;
-});
+  state.fixes.forEach((fix, i) => {
+    if (!fix.enabled || !fix.corrected.trim()) return;
+    const bx = (fix.box.x / 100) * W;
+    const by = (fix.box.y / 100) * H;
+    const bw = (fix.box.width / 100) * W;
+    const bh = (fix.box.height / 100) * H;
+    const padX = bw * 0.06 + 4, padY = bh * 0.18 + 3;
 
-window.addEventListener('resize', syncCompareOverlayWidth);
+    // Cover the erroneous text.
+    ctx.fillStyle = fix.bgColor;
+    ctx.fillRect(bx - padX, by - padY, bw + padX * 2, bh + padY * 2);
 
-els.viewToggle.addEventListener('click', (e) => {
-  const mode = e.target.dataset.mode;
-  if (!mode) return;
-  document.querySelectorAll('.toggle-btn').forEach((b) => b.classList.remove('active'));
-  e.target.classList.add('active');
+    // Fit font size: start from estimated size, shrink to fit box width.
+    let fontPx = (fix.fontSizePercent / 100) * H * fix.fontScale;
+    const setFont = () => { ctx.font = `${fix.bold ? 'bold ' : ''}${fontPx}px ${FONT_STACK}`; };
+    setFont();
+    const textWidth = ctx.measureText(fix.corrected).width;
+    const maxWidth = bw + padX * 2;
+    if (textWidth > maxWidth) {
+      fontPx *= maxWidth / textWidth;
+      setFont();
+    }
 
-  if (mode === 'fixed') {
-    els.originalOverlay.classList.add('hidden');
-    els.compareSlider.classList.add('hidden');
-  } else {
-    els.originalOverlay.classList.remove('hidden');
-    els.compareSlider.classList.remove('hidden');
+    ctx.fillStyle = fix.textColor;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.direction = 'rtl';
+    ctx.fillText(fix.corrected, bx + bw / 2, by + bh / 2 + fontPx * 0.04);
+
+    if (guides) {
+      ctx.save();
+      ctx.strokeStyle = '#e8590c';
+      ctx.lineWidth = Math.max(2, W / 400);
+      ctx.setLineDash([10, 7]);
+      ctx.strokeRect(bx - padX, by - padY, bw + padX * 2, bh + padY * 2);
+      ctx.setLineDash([]);
+      const r = Math.max(14, W / 55);
+      ctx.fillStyle = '#e8590c';
+      ctx.beginPath();
+      ctx.arc(bx - padX, by - padY, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = `bold ${r * 1.1}px ${FONT_STACK}`;
+      ctx.direction = 'ltr';
+      ctx.fillText(String(i + 1), bx - padX, by - padY + 1);
+      ctx.restore();
+    }
+  });
+}
+
+function drawPreview() {
+  if (!state.image) return;
+  renderToCanvas(els.previewCanvas, { guides: els.showGuides.checked });
+}
+els.showGuides.addEventListener('change', drawPreview);
+
+// ---------- drag fixes on the preview ----------
+let drag = null;
+function canvasPoint(e) {
+  const rect = els.previewCanvas.getBoundingClientRect();
+  return {
+    xPct: ((e.clientX - rect.left) / rect.width) * 100,
+    yPct: ((e.clientY - rect.top) / rect.height) * 100,
+  };
+}
+els.previewCanvas.addEventListener('pointerdown', (e) => {
+  const p = canvasPoint(e);
+  // Topmost (last) enabled fix containing the point wins.
+  for (let i = state.fixes.length - 1; i >= 0; i--) {
+    const f = state.fixes[i];
+    if (!f.enabled) continue;
+    if (p.xPct >= f.box.x - 1 && p.xPct <= f.box.x + f.box.width + 1 &&
+        p.yPct >= f.box.y - 1 && p.yPct <= f.box.y + f.box.height + 1) {
+      drag = { fix: f, dx: p.xPct - f.box.x, dy: p.yPct - f.box.y };
+      els.previewCanvas.setPointerCapture(e.pointerId);
+      e.preventDefault();
+      break;
+    }
   }
 });
+els.previewCanvas.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  const p = canvasPoint(e);
+  drag.fix.box.x = clamp(p.xPct - drag.dx, 0, 100 - drag.fix.box.width);
+  drag.fix.box.y = clamp(p.yPct - drag.dy, 0, 100 - drag.fix.box.height);
+  drawPreview();
+});
+['pointerup', 'pointercancel'].forEach((ev) =>
+  els.previewCanvas.addEventListener(ev, () => { drag = null; }));
 
-els.downloadBtn.addEventListener('click', async () => {
-  if (!state.fixedDataUrl) return;
-  const blob = await dataUrlToBlob(state.fixedDataUrl);
-  const url = URL.createObjectURL(blob);
+// ---------- export ----------
+function exportBlob(type, quality) {
+  return new Promise((resolve) => {
+    const canvas = document.createElement('canvas');
+    renderToCanvas(canvas, { guides: false });
+    canvas.toBlob(resolve, type, quality);
+  });
+}
+async function download(type, ext, quality) {
+  if (!state.image) return;
+  const blob = await exportBlob(type, quality);
   const a = document.createElement('a');
-  a.href = url;
-  a.download = `fixed-hebrew-ad-${Date.now()}.png`;
-  document.body.appendChild(a);
+  a.href = URL.createObjectURL(blob);
+  a.download = `${state.fileName}-מתוקן.${ext}`;
   a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
-});
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  setStatus('התמונה המתוקנת ירדה למכשיר 🎉', 'ok');
+}
+els.downloadPngBtn.addEventListener('click', () => download('image/png', 'png'));
+els.downloadJpgBtn.addEventListener('click', () => download('image/jpeg', 'jpg', 0.92));
 
-els.copyBtn.addEventListener('click', async () => {
-  if (!state.fixedDataUrl) return;
-  try {
-    const blob = await dataUrlToBlob(state.fixedDataUrl);
-    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-    setStatus('התמונה הועתקה ללוח בהצלחה.');
-  } catch {
-    setStatus('הדפדפן לא תומך בהעתקת תמונה ישירה ללוח.', true);
-  }
-});
-
-els.shareBtn.addEventListener('click', async () => {
-  if (!state.fixedDataUrl) return;
-  try {
-    const blob = await dataUrlToBlob(state.fixedDataUrl);
-    const file = new File([blob], 'fixed-hebrew-ad.png', { type: 'image/png' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      await navigator.share({
-        files: [file],
-        title: 'מודעה מתוקנת',
-      });
-    } else {
-      window.open(state.fixedDataUrl, '_blank');
+if (navigator.canShare) {
+  els.shareBtn.classList.remove('hidden');
+  els.shareBtn.addEventListener('click', async () => {
+    const blob = await exportBlob('image/png');
+    const file = new File([blob], `${state.fileName}-מתוקן.png`, { type: 'image/png' });
+    if (navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: 'מודעה מתוקנת' }); } catch { /* user cancelled */ }
     }
-  } catch (err) {
-    if (err.name !== 'AbortError') {
-      setStatus('לא ניתן לפתוח את תפריט השיתוף במכשיר זה.', true);
-    }
-  }
-});
+  });
+}

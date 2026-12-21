@@ -3,104 +3,78 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Hebrew Ad Proofreader | תיקון עברית במודעות AI</title>
+  <title>מתקן עברית במודעות</title>
+  <meta name="description" content="מעלים מודעה, מוצאים שגיאות כתיב ואותיות כפולות בעברית, ומורידים תמונה מתוקנת." />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="container topbar-inner">
-      <div>
-        <h1>Hebrew Ad Proofreader</h1>
-        <p class="subtitle">זיהוי ותיקון שגיאות כתיב, אותיות כפולות וטיפוגרפיית RTL במודעות שיווקיות</p>
-      </div>
-      <button id="loadSampleBtn" class="btn btn-secondary" type="button">
-        טען מודעת דוגמה
-      </button>
+  <header class="hero">
+    <div class="container">
+      <div class="hero-badge">✏️ תיקון עברית במודעות</div>
+      <h1>המודעה יפה.<br />העברית? נתקן אותה.</h1>
+      <p class="hero-sub">מעלים תמונה של מודעה, אנחנו מוצאים שגיאות כתיב ואותיות כפולות,
+        מתקנים על התמונה עצמה, ומורידים אותה מוכנה לפרסום. בחינם.</p>
+      <ol class="steps">
+        <li><span>1</span> מעלים תמונה</li>
+        <li><span>2</span> סורקים שגיאות</li>
+        <li><span>3</span> מורידים מתוקן</li>
+      </ol>
     </div>
   </header>
 
-  <main class="container main-grid">
-    <!-- Left Column: Upload & Audit Controls -->
-    <section class="card">
-      <h2>1. העלאת מודעה וסריקה לשונית</h2>
-
-      <div id="dropZone" class="dropzone" tabindex="0">
-        <p class="dropzone-title">גרור תמונה לכאן או לחץ לבחירת קובץ</p>
-        <p class="dropzone-hint">תומך ב-PNG, JPG, WebP או הדבקה מהלוח (Ctrl+V)</p>
-        <button id="selectFileBtn" class="btn btn-primary" type="button">בחר קובץ מהמכשיר</button>
+  <main class="container">
+    <section class="card" id="uploadCard">
+      <div id="dropZone" class="dropzone" tabindex="0" role="button" aria-label="בחירת תמונה">
+        <div class="dropzone-icon">🖼️</div>
+        <p class="dropzone-title">לחצו כאן לבחירת תמונה</p>
+        <p class="dropzone-hint">או גררו אותה לכאן, או הדביקו מהלוח (Ctrl+V)</p>
+        <span class="btn btn-primary">בחירת תמונה מהמכשיר</span>
         <input id="fileInput" type="file" accept="image/*" class="sr-only" />
       </div>
-
-      <div id="fileMeta" class="file-meta hidden"></div>
-
-      <div class="form-group">
-        <label for="brandDictInput">מילון מותג (מילים שאסור לשנות, מופרדות בפסיק)</label>
-        <input
-          id="brandDictInput"
-          type="text"
-          placeholder="לדוגמה: GIFTen, reStore, סייל-פלוס"
-        />
+      <div class="upload-row">
+        <span id="fileMeta" class="file-meta hidden"></span>
+        <button id="loadSampleBtn" class="btn btn-ghost" type="button">אין מודעה? נסו דוגמה</button>
       </div>
 
-      <button id="analyzeBtn" class="btn btn-primary full-width" type="button" disabled>
-        סרוק שגיאות עברית
+      <details class="brand-details">
+        <summary>מילון מותג (לא חובה)</summary>
+        <label for="brandDictInput">מילים שאסור לשנות, מופרדות בפסיק</label>
+        <input id="brandDictInput" type="text" placeholder="לדוגמה: שם המותג, סלוגן קבוע" />
+      </details>
+
+      <button id="analyzeBtn" class="btn btn-primary btn-big full-width" type="button" disabled>
+        🔍 סריקת שגיאות עברית
       </button>
-
-      <div id="auditSection" class="audit-section hidden">
-        <div class="audit-header">
-          <h3>2. תיקונים שאותרו (ניתן לערוך ידנית)</h3>
-          <button id="addFixBtn" class="btn btn-ghost" type="button">+ הוסף תיקון</button>
-        </div>
-
-        <div id="fixesList" class="fixes-list"></div>
-
-        <button id="renderFixBtn" class="btn btn-accent full-width" type="button">
-          הפק תמונה מתוקנת
-        </button>
-      </div>
+      <div id="statusBanner" class="status-banner hidden" role="status"></div>
     </section>
 
-    <!-- Right Column: Visual Preview, Comparison & Export -->
-    <section class="card">
-      <div class="preview-header">
-        <h2>3. תצוגה מקדימה והשוואה</h2>
-        <div id="viewToggle" class="toggle-group hidden">
-          <button data-mode="split" class="toggle-btn active" type="button">לפני / אחרי</button>
-          <button data-mode="fixed" class="toggle-btn" type="button">מתוקן בלבד</button>
-        </div>
-      </div>
+    <section class="card hidden" id="resultCard">
+      <h2>התיקונים</h2>
+      <p class="hint">אפשר לערוך כל תיקון, לכבות אותו, לשנות גודל גופן,
+        ולגרור אותו על התמונה כדי לכוונן את המיקום.</p>
+      <div id="fixesList" class="fixes-list"></div>
+      <button id="addFixBtn" class="btn btn-ghost" type="button">+ הוספת תיקון ידני</button>
 
-      <div id="canvasEmptyState" class="empty-state">
-        העלה מודעה או לחץ על "טען מודעת דוגמה" כדי להתחיל
+      <div class="preview-wrap">
+        <canvas id="previewCanvas"></canvas>
       </div>
+      <label class="guides-row">
+        <input type="checkbox" id="showGuides" checked />
+        הצגת מסגרות סימון (לא יופיעו בתמונה המורדת)
+      </label>
 
-      <div id="previewWrapper" class="preview-wrapper hidden">
-        <div id="compareContainer" class="compare-container">
-          <img id="fixedImage" alt="תמונה מתוקנת" />
-          <div id="originalOverlay" class="original-overlay">
-            <img id="originalImage" alt="תמונה מקורית" />
-          </div>
-          <input
-            id="compareSlider"
-            type="range"
-            min="0"
-            max="100"
-            value="50"
-            aria-label="סליידר השוואה לפני ואחרי"
-          />
-        </div>
+      <div class="export-actions">
+        <button id="downloadPngBtn" class="btn btn-primary btn-big" type="button">⬇️ הורדת PNG</button>
+        <button id="downloadJpgBtn" class="btn btn-secondary btn-big" type="button">הורדת JPG</button>
+        <button id="shareBtn" class="btn btn-secondary btn-big hidden" type="button">שיתוף</button>
       </div>
-
-      <div id="statusBanner" class="status-banner hidden"></div>
-      <ul id="verificationLogs" class="logs-list hidden"></ul>
-
-      <div id="exportActions" class="export-actions hidden">
-        <button id="downloadBtn" class="btn btn-primary" type="button">הורד PNG באיכות מלאה</button>
-        <button id="copyBtn" class="btn btn-secondary" type="button">העתק ללוח</button>
-        <button id="shareBtn" class="btn btn-secondary" type="button">שתף / שמור בנייד</button>
-      </div>
+      <p class="hint center">התמונה יורדת באותו גודל כמו המקור.</p>
     </section>
   </main>
+
+  <footer class="footer">
+    <div class="container">נבנה כדי שמודעות בעברית ייראו מקצועיות באמת.</div>
+  </footer>
 
   <script type="module" src="/app.js"></script>
 </body>
