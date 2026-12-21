@@ -15,7 +15,8 @@ const state = {
   fileName: 'מודעה',
   dataUrl: null,      // original image as data URL (for analyze)
   mimeType: 'image/png',
-  fixes: [],          // {original, corrected, reason, box{x,y,width,height %}, textColor, bgColor, fontSizePercent, bold, enabled, fontScale}
+  fixes: [],
+  originalCanvas: null, // offscreen copy of the original, for background sampling
 };
 
 const FONT_STACK = '"Segoe UI", system-ui, Arial, sans-serif';
@@ -31,6 +32,102 @@ function validHex(c, fallback) {
   return typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c.trim()) ? c.trim() : fallback;
 }
 
+// Gemini grounding often returns a 0-1000 scale despite being asked for
+// percents. Normalize any value >100 down by 10x so boxes are not clamped
+// into the bottom-right corner (the likely cause of "found but not fixed").
+function pct(value, fallback) {
+  let v = Number(value);
+  if (!Number.isFinite(v)) return fallback;
+  while (v > 100) v /= 10;
+  return clamp(v, 0, 100);
+}
+function normalizeBox(box, fallback = { x: 10, y: 10, width: 30, height: 6 }) {
+  if (!box || typeof box !== 'object') return { ...fallback };
+  // If ANY coordinate exceeds 100 the whole box is on a 0-1000 scale:
+  // divide every value, including small ones like height=60 (-> 6%).
+  const raw = [box.x, box.y, box.width, box.height].map(Number);
+  if (raw.some((v) => Number.isFinite(v) && v > 100)) {
+    box = { x: raw[0] / 10, y: raw[1] / 10, width: raw[2] / 10, height: raw[3] / 10 };
+  }
+  const x = Math.min(98, pct(box.x, fallback.x));
+  const y = Math.min(98, pct(box.y, fallback.y));
+  return {
+    x, y,
+    width: Math.min(100 - x, Math.max(2, pct(box.width, fallback.width))),
+    height: Math.min(100 - y, Math.max(1, pct(box.height, fallback.height))),
+  };
+}
+function hexToRgb(hex) {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return { r: 0, g: 0, b: 0 };
+  const n = parseInt(m[1], 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+function rgbToHex(r, g, b) {
+  return '#' + [r, g, b].map((v) => clamp(Math.round(v), 0, 255).toString(16).padStart(2, '0')).join('');
+}
+function luminance({ r, g, b }) {
+  const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+function contrastRatio(a, b) {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+// Sample the REAL background from pixels in a ring just outside the box.
+// Median per channel, so neighbouring letters / decorations don't skew it.
+function sampleBackground(box) {
+  const src = state.originalCanvas;
+  if (!src) return null;
+  const W = src.width, H = src.height;
+  const bx = (box.x / 100) * W, by = (box.y / 100) * H;
+  const bw = (box.width / 100) * W, bh = (box.height / 100) * H;
+  const ringX = Math.max(6, bw * 0.12), ringY = Math.max(6, bh * 0.5);
+  const x0 = Math.max(0, Math.floor(bx - ringX)), x1 = Math.min(W, Math.ceil(bx + bw + ringX));
+  const y0 = Math.max(0, Math.floor(by - ringY)), y1 = Math.min(H, Math.ceil(by + bh + ringY));
+  if (x1 - x0 < 2 || y1 - y0 < 2) return null;
+  let data;
+  try { data = src.getContext('2d').getImageData(x0, y0, x1 - x0, y1 - y0).data; }
+  catch { return null; }
+  const rs = [], gs = [], bs = [];
+  const step = Math.max(1, Math.floor(Math.min(x1 - x0, y1 - y0) / 40));
+  for (let y = 0; y < y1 - y0; y += step) {
+    for (let x = 0; x < x1 - x0; x += step) {
+      const px = x0 + x, py = y0 + y;
+      const inside = px >= bx && px <= bx + bw && py >= by && py <= by + bh;
+      if (inside) continue; // ring only, never the letters themselves
+      const i = (y * (x1 - x0) + x) * 4;
+      if (data[i + 3] < 200) continue;
+      rs.push(data[i]); gs.push(data[i + 1]); bs.push(data[i + 2]);
+    }
+  }
+  if (rs.length < 8) return null;
+  const median = (arr) => arr.sort((a, b) => a - b)[Math.floor(arr.length / 2)];
+  return rgbToHex(median(rs), median(gs), median(bs));
+}
+// Give a fix a sampled background and a text color that is actually visible on it.
+function applySampledColors(fix) {
+  const sampled = sampleBackground(fix.box);
+  if (sampled && fix.bgAuto !== false) fix.bgColor = sampled;
+  if (fix.textAuto !== false) {
+    const bg = hexToRgb(fix.bgColor);
+    if (contrastRatio(hexToRgb(fix.textColor), bg) < 3) {
+      fix.textColor = contrastRatio({ r: 0, g: 0, b: 0 }, bg) >= contrastRatio({ r: 255, g: 255, b: 255 }, bg)
+        ? '#111111' : '#ffffff';
+    }
+  }
+  return fix;
+}
+// Decide what to draw: the whole corrected line when we have a reliable
+// line box much wider than the word box (more forgiving), else the word.
+function effectiveDraw(fix) {
+  const line = (fix.correctedLine || '').trim();
+  if (line && fix.lineBox && fix.lineBox.width > fix.box.width * 1.8 && fix.lineBox.width >= 25) {
+    return { text: line, box: fix.lineBox, isLine: true };
+  }
+  return { text: fix.corrected, box: fix.box, isLine: false };
+}
+
 // ---------- image loading ----------
 function loadImageFromDataUrl(dataUrl, name, mimeType) {
   const img = new Image();
@@ -40,6 +137,10 @@ function loadImageFromDataUrl(dataUrl, name, mimeType) {
     state.mimeType = mimeType || 'image/png';
     state.fileName = (name || 'מודעה').replace(/\.[^.]+$/, '');
     state.fixes = [];
+    const oc = document.createElement('canvas');
+    oc.width = img.naturalWidth; oc.height = img.naturalHeight;
+    oc.getContext('2d').drawImage(img, 0, 0);
+    state.originalCanvas = oc;
     els.resultCard.classList.add('hidden');
     els.fileMeta.textContent = `${name || 'תמונה'} · ${img.naturalWidth}×${img.naturalHeight}`;
     els.fileMeta.classList.remove('hidden');
@@ -120,23 +221,37 @@ els.analyzeBtn.addEventListener('click', async () => {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'הסריקה נכשלה. נסו שוב בעוד רגע.');
 
-    state.fixes = (data.fixes || []).map((f) => ({
-      original: f.original || '',
-      corrected: f.corrected || '',
-      reason: f.reason || '',
-      box: {
-        x: clamp(Number(f.box?.x) || 10, 0, 98),
-        y: clamp(Number(f.box?.y) || 10, 0, 98),
-        width: clamp(Number(f.box?.width) || 30, 2, 100),
-        height: clamp(Number(f.box?.height) || 6, 1, 100),
-      },
-      textColor: validHex(f.textColor, '#1a1a1a'),
-      bgColor: validHex(f.bgColor, '#ffffff'),
-      fontSizePercent: clamp(Number(f.fontSizePercent) || 4, 1, 25),
-      bold: Boolean(f.bold),
-      enabled: true,
-      fontScale: 1,
-    }));
+    const seenLines = new Set();
+    state.fixes = (data.fixes || []).map((f) => {
+      let fontSizePercent = Number(f.fontSizePercent);
+      if (!Number.isFinite(fontSizePercent) || fontSizePercent <= 0) fontSizePercent = 4;
+      while (fontSizePercent > 25) fontSizePercent /= 10;
+      const fix = {
+        original: f.original || '',
+        corrected: f.corrected || '',
+        reason: f.reason || '',
+        lineText: f.lineText || '',
+        correctedLine: f.correctedLine || '',
+        box: normalizeBox(f.box),
+        lineBox: f.lineBox ? normalizeBox(f.lineBox) : null,
+        textColor: validHex(f.textColor, '#1a1a1a'),
+        bgColor: validHex(f.bgColor, '#ffffff'),
+        fontSizePercent: clamp(fontSizePercent, 1, 25),
+        bold: Boolean(f.bold),
+        enabled: true,
+        fontScale: 1,
+        bgAuto: true,
+        textAuto: true,
+      };
+      // If several fixes redraw the same whole line, draw it only once.
+      const draw = effectiveDraw(fix);
+      if (draw.isLine) {
+        const key = `${Math.round(fix.lineBox.y)}|${fix.correctedLine}`;
+        if (seenLines.has(key)) fix.correctedLine = '';
+        else seenLines.add(key);
+      }
+      return applySampledColors(fix);
+    });
 
     renderFixesList();
     els.resultCard.classList.remove('hidden');
@@ -163,80 +278,37 @@ function renderFixesList() {
     return;
   }
   state.fixes.forEach((fix, i) => {
-    const item = document.createElement('div');
-    item.className = 'fix-item' + (fix.enabled ? '' : ' off');
-    item.innerHTML = `
-      <div class="fix-head">
-        <span class="fix-num">${i + 1}</span>
-        <span class="fix-orig"></span>
-        <span class="fix-arrow">←</span>
-        <input class="fix-corrected" type="text" aria-label="טקסט מתוקן" />
-        <label class="switch"><input type="checkbox" class="fix-enabled" ${fix.enabled ? 'checked' : ''} /> פעיל</label>
-      </div>
-      <p class="fix-reason"></p>
-      <div class="fix-controls">
-        <label>גודל גופן <input type="range" class="fix-size" min="50" max="200" value="${Math.round(fix.fontScale * 100)}" /></label>
-        <label>צבע טקסט <input type="color" class="fix-text-color" value="${fix.textColor}" /></label>
-        <label>צבע רקע <input type="color" class="fix-bg-color" value="${fix.bgColor}" /></label>
-      </div>`;
-    item.querySelector('.fix-orig').textContent = fix.original || '(ידני)';
-    item.querySelector('.fix-reason').textContent = fix.reason || '';
-    const correctedInput = item.querySelector('.fix-corrected');
-    correctedInput.value = fix.corrected;
-    correctedInput.addEventListener('input', () => { fix.corrected = correctedInput.value; drawPreview(); });
-    item.querySelector('.fix-enabled').addEventListener('change', (e) => {
-      fix.enabled = e.target.checked;
-      item.classList.toggle('off', !fix.enabled);
-      drawPreview();
-    });
-    item.querySelector('.fix-size').addEventListener('input', (e) => {
-      fix.fontScale = Number(e.target.value) / 100; drawPreview();
-    });
-    item.querySelector('.fix-text-color').addEventListener('input', (e) => { fix.textColor = e.target.value; drawPreview(); });
-    item.querySelector('.fix-bg-color').addEventListener('input', (e) => { fix.bgColor = e.target.value; drawPreview(); });
-    els.fixesList.appendChild(item);
-  });
-}
+    if (!fix.enabled) return;
+    const draw = effectiveDraw(fix);
+    if (!draw.text.trim()) return;
+    const bx = (draw.box.x / 100) * W;
+    const by = (draw.box.y / 100) * H;
+    const bw = (draw.box.width / 100) * W;
+    const bh = (draw.box.height / 100) * H;
+    // Generous cover so the original word is fully hidden even if the
+    // model's box is a bit tight or slightly offset.
+    const padX = Math.max(bw * 0.15, W * 0.008, 6);
+    const padY = Math.max(bh * 0.35, H * 0.006, 4);
+    const coverX = Math.max(0, bx - padX), coverY = Math.max(0, by - padY);
+    const coverW = Math.min(W - coverX, bw + padX * 2);
+    const coverH = Math.min(H - coverY, bh + padY * 2);
 
-els.addFixBtn.addEventListener('click', () => {
-  state.fixes.push({
-    original: '', corrected: 'טקסט מתוקן', reason: 'תיקון ידני — גררו אותו למקום הנכון על התמונה.',
-    box: { x: 35, y: 45, width: 30, height: 7 },
-    textColor: '#1a1a1a', bgColor: '#ffffff', fontSizePercent: 4.5,
-    bold: true, enabled: true, fontScale: 1,
-  });
-  renderFixesList();
-  drawPreview();
-});
-
-// ---------- canvas rendering ----------
-function renderToCanvas(canvas, { guides = false } = {}) {
-  const img = state.image;
-  if (!img) return;
-  canvas.width = img.naturalWidth;
-  canvas.height = img.naturalHeight;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(img, 0, 0);
-  const W = canvas.width, H = canvas.height;
-
-  state.fixes.forEach((fix, i) => {
-    if (!fix.enabled || !fix.corrected.trim()) return;
-    const bx = (fix.box.x / 100) * W;
-    const by = (fix.box.y / 100) * H;
-    const bw = (fix.box.width / 100) * W;
-    const bh = (fix.box.height / 100) * H;
-    const padX = bw * 0.06 + 4, padY = bh * 0.18 + 3;
-
-    // Cover the erroneous text.
     ctx.fillStyle = fix.bgColor;
-    ctx.fillRect(bx - padX, by - padY, bw + padX * 2, bh + padY * 2);
+    ctx.fillRect(coverX, coverY, coverW, coverH);
 
-    // Fit font size: start from estimated size, shrink to fit box width.
-    let fontPx = (fix.fontSizePercent / 100) * H * fix.fontScale;
+    // Font: at least ~85% of the box height so it is clearly visible,
+    // grow to fill the box width, but never absurdly taller than the box.
+    let fontPx = Math.max((fix.fontSizePercent / 100) * H, bh * 0.85) * fix.fontScale;
+    fontPx = Math.max(fontPx, Math.min(H * 0.02, bh)); // sane minimum
     const setFont = () => { ctx.font = `${fix.bold ? 'bold ' : ''}${fontPx}px ${FONT_STACK}`; };
     setFont();
-    const textWidth = ctx.measureText(fix.corrected).width;
-    const maxWidth = bw + padX * 2;
+    let textWidth = ctx.measureText(draw.text).width;
+    const maxWidth = coverW * 0.98;
+    if (textWidth > 0 && textWidth < maxWidth) {
+      fontPx = Math.min(fontPx * (maxWidth / textWidth), bh * 1.25 * fix.fontScale);
+      setFont();
+      textWidth = ctx.measureText(draw.text).width;
+    }
     if (textWidth > maxWidth) {
       fontPx *= maxWidth / textWidth;
       setFont();
@@ -246,24 +318,26 @@ function renderToCanvas(canvas, { guides = false } = {}) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.direction = 'rtl';
-    ctx.fillText(fix.corrected, bx + bw / 2, by + bh / 2 + fontPx * 0.04);
+    ctx.fillText(draw.text, bx + bw / 2, by + bh / 2 + fontPx * 0.04);
 
     if (guides) {
       ctx.save();
       ctx.strokeStyle = '#e8590c';
       ctx.lineWidth = Math.max(2, W / 400);
       ctx.setLineDash([10, 7]);
-      ctx.strokeRect(bx - padX, by - padY, bw + padX * 2, bh + padY * 2);
+      ctx.strokeRect(coverX, coverY, coverW, coverH);
       ctx.setLineDash([]);
       const r = Math.max(14, W / 55);
       ctx.fillStyle = '#e8590c';
       ctx.beginPath();
-      ctx.arc(bx - padX, by - padY, r, 0, Math.PI * 2);
+      ctx.arc(coverX, coverY, r, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#fff';
       ctx.font = `bold ${r * 1.1}px ${FONT_STACK}`;
       ctx.direction = 'ltr';
-      ctx.fillText(String(i + 1), bx - padX, by - padY + 1);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(i + 1), coverX, coverY + 1);
       ctx.restore();
     }
   });
@@ -290,9 +364,10 @@ els.previewCanvas.addEventListener('pointerdown', (e) => {
   for (let i = state.fixes.length - 1; i >= 0; i--) {
     const f = state.fixes[i];
     if (!f.enabled) continue;
-    if (p.xPct >= f.box.x - 1 && p.xPct <= f.box.x + f.box.width + 1 &&
-        p.yPct >= f.box.y - 1 && p.yPct <= f.box.y + f.box.height + 1) {
-      drag = { fix: f, dx: p.xPct - f.box.x, dy: p.yPct - f.box.y };
+    const b = effectiveDraw(f).box;
+    if (p.xPct >= b.x - 1 && p.xPct <= b.x + b.width + 1 &&
+        p.yPct >= b.y - 1 && p.yPct <= b.y + b.height + 1) {
+      drag = { fix: f, box: b, dx: p.xPct - b.x, dy: p.yPct - b.y };
       els.previewCanvas.setPointerCapture(e.pointerId);
       e.preventDefault();
       break;
@@ -302,12 +377,15 @@ els.previewCanvas.addEventListener('pointerdown', (e) => {
 els.previewCanvas.addEventListener('pointermove', (e) => {
   if (!drag) return;
   const p = canvasPoint(e);
-  drag.fix.box.x = clamp(p.xPct - drag.dx, 0, 100 - drag.fix.box.width);
-  drag.fix.box.y = clamp(p.yPct - drag.dy, 0, 100 - drag.fix.box.height);
+  drag.box.x = clamp(p.xPct - drag.dx, 0, 100 - drag.box.width);
+  drag.box.y = clamp(p.yPct - drag.dy, 0, 100 - drag.box.height);
   drawPreview();
 });
 ['pointerup', 'pointercancel'].forEach((ev) =>
-  els.previewCanvas.addEventListener(ev, () => { drag = null; }));
+  els.previewCanvas.addEventListener(ev, () => {
+    if (drag) { applySampledColors(drag.fix); renderFixesList(); drawPreview(); }
+    drag = null;
+  }));
 
 // ---------- export ----------
 function exportBlob(type, quality) {
